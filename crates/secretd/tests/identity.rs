@@ -153,7 +153,9 @@ mod pidfd {
         // Alive: ordinary request waits for the owner.
         c.send("secret.get", json!({"name": "db-password"})).await;
         let n = h.notifier.wait_for(1).await;
-        h.core.deny(&n[0].request_id, secretd::core::Source::Admin);
+        h.core
+            .deny(&n[0].request_id, secretd::core::Source::Admin)
+            .await;
         assert_eq!(err_kind(&c.recv().await.unwrap()), "DENIED");
         // The process dies; /proc still (wrongly, as after pid reuse) looks the same.
         child.kill().unwrap();

@@ -14,7 +14,7 @@ name = "secretd"
 path = "src/main.rs"
 
 [dependencies]
-secret-proto = { path = "../secret-proto", features = ["server"] }
+secret-proto = { path = "../secret-proto", features = ["server", "audit"] }
 anyhow.workspace = true
 async-trait = "0.1"
 base64 = "0.22"

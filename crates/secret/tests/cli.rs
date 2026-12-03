@@ -159,7 +159,7 @@ owner_emails = ["o@example.com"]
 
     async fn deny(&self, n: usize) {
         let x = self.nth(n).await;
-        self.core.deny(&x.request_id, Source::Admin);
+        self.core.deny(&x.request_id, Source::Admin).await;
     }
 
     fn notifications(&self) -> Vec<Notification> {

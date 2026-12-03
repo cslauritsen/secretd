@@ -251,19 +251,50 @@ impl Core {
         *self.cfg.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(cfg);
     }
 
-    pub fn audit(&self, ev: &AuditEvent) -> std::io::Result<()> {
-        self.audit.log(ev).inspect_err(|e| {
-            tracing::error!("audit log write failed: {e}");
+    /// Write an event and wait until every required sink confirmed it (the
+    /// local file, and acks from required remote sinks). Used where an audit
+    /// failure changes what happens next. Never call with a std `Mutex`
+    /// guard held.
+    pub async fn audit(&self, ev: &AuditEvent) -> std::io::Result<()> {
+        self.audit.log_acked(ev).await.inspect_err(|e| {
+            tracing::error!("audit write failed: {e}");
         })
     }
 
-    fn audit_for(&self, ev: AuditEvent, caller: &Caller) -> std::io::Result<()> {
-        let mut ev = ev;
+    /// Write an event without waiting for remote acks (fail-safe events
+    /// whose result is ignored, and unauthenticated HTTP events that must not
+    /// tie up a connection while a remote sink is slow).
+    pub fn audit_nowait(&self, ev: &AuditEvent) -> std::io::Result<()> {
+        self.audit.log(ev).inspect_err(|e| {
+            tracing::error!("audit write failed: {e}");
+        })
+    }
+
+    fn audit_best_effort(&self, ev: &AuditEvent) -> std::io::Result<()> {
+        self.audit.log_best_effort(ev).inspect_err(|e| {
+            tracing::error!("audit write failed: {e}");
+        })
+    }
+
+    fn with_caller(mut ev: AuditEvent, caller: &Caller) -> AuditEvent {
         ev.uid = Some(caller.uid);
         ev.gid = Some(caller.gid);
         ev.pid = Some(caller.pid);
         ev.exe = caller.proc.as_ref().map(|p| p.exe.clone());
-        self.audit(&ev)
+        ev
+    }
+
+    async fn audit_for(&self, ev: AuditEvent, caller: &Caller) -> std::io::Result<()> {
+        self.audit(&Self::with_caller(ev, caller)).await
+    }
+
+    fn audit_for_nowait(&self, ev: AuditEvent, caller: &Caller) -> std::io::Result<()> {
+        self.audit_nowait(&Self::with_caller(ev, caller))
+    }
+
+    /// Current chain head of the audit log.
+    pub fn audit_head(&self) -> secret_proto::auditchain::Head {
+        self.audit.head()
     }
 
     fn rejection_event(
@@ -368,10 +399,10 @@ impl Core {
             }
         };
         for s in &summaries {
-            let _ = self.audit(s);
+            let _ = self.audit_best_effort(s);
         }
         if write_now {
-            self.audit(&ev)
+            self.audit_best_effort(&ev)
         } else {
             Ok(())
         }
@@ -394,7 +425,7 @@ impl Core {
             });
         }
         for s in &out {
-            let _ = self.audit(s);
+            let _ = self.audit_best_effort(s);
         }
     }
 
@@ -555,6 +586,7 @@ impl Core {
         // coalesced, and the attempt limiter above bounds how many requests per
         // minute and uid get this far.
         self.audit_for(AuditEvent::new("request_received").secret(&name), caller)
+            .await
             .map_err(|_| internal())?;
         let secret_cfg = cfg.secret(&name).ok_or_else(internal)?;
         let proc = caller.proc.as_ref().ok_or_else(internal)?;
@@ -640,6 +672,7 @@ impl Core {
                 AuditEvent::new("notified").request(&id).secret(&name),
                 caller,
             )
+            .await
             .map_err(|_| ())
         };
         tokio::pin!(notify_fut);
@@ -690,6 +723,7 @@ impl Core {
                                 .source(source_ip),
                             caller,
                         )
+                        .await
                         .is_ok();
                     let _ = ack.send(audited);
                     if audited {
@@ -710,7 +744,7 @@ impl Core {
             }
             Done::NotifyFailed => {
                 self.remove(&id);
-                let _ = self.audit_for(
+                let _ = self.audit_for_nowait(
                     AuditEvent::new("notify_failed").request(&id).secret(&name),
                     caller,
                 );
@@ -722,12 +756,13 @@ impl Core {
                     AuditEvent::new("timeout").request(&id).secret(&name),
                     caller,
                 )
+                .await
                 .map_err(|_| internal())?;
                 Err(RpcError::new(ErrorKind::Timeout))
             }
             Done::Gone => {
                 self.remove(&id);
-                let _ = self.audit_for(
+                let _ = self.audit_for_nowait(
                     AuditEvent::new("client_disconnected")
                         .request(&id)
                         .secret(&name),
@@ -831,7 +866,7 @@ impl Core {
 
     /// Owner denies the request. A request whose approval is being processed
     /// (store unsealing) can no longer be denied.
-    pub fn deny(&self, id: &str, source: Source) -> DenyOutcome {
+    pub async fn deny(&self, id: &str, source: Source) -> DenyOutcome {
         let mut p = {
             let mut st = self.lock();
             match st.pending.get(id) {
@@ -845,18 +880,27 @@ impl Core {
             }
             st.pending.remove(id).expect("checked above")
         };
-        let audited = self
-            .audit_for(
+        // The line is written (and queued for remote sinks) before the client
+        // is told; remote acks are awaited only afterwards, so a slow remote
+        // sink never delays the denial itself.
+        let ticket = self.audit.submit(
+            &Self::with_caller(
                 AuditEvent::new("denied")
                     .request(id)
                     .secret(&p.secret)
                     .source(source.ip()),
                 &p.caller,
-            )
-            .is_ok();
+            ),
+            crate::audit::Class::Acked,
+        );
         if let Some(tx) = p.tx.take() {
             let _ = tx.send(Outcome::Denied);
         }
+        let audited = ticket
+            .wait()
+            .await
+            .inspect_err(|e| tracing::error!("audit write failed: {e}"))
+            .is_ok();
         // Denial is the fail-safe direction, so it proceeds even when the
         // audit log is dead; the caller is told that it was not recorded.
         if audited {
@@ -934,6 +978,7 @@ impl Core {
                     .source(source.ip()),
                 &caller,
             )
+            .await
             .is_err()
         {
             self.conclude(id, tx, Outcome::Internal);
@@ -944,7 +989,7 @@ impl Core {
         if !self.verify_caller(&caller) {
             // The request is aborted either way (fail-safe), so a dead audit
             // log is only logged (Core::audit reports the error).
-            let _ = self.audit_for(
+            let _ = self.audit_for_nowait(
                 AuditEvent::new("caller_changed")
                     .request(id)
                     .secret(&name)
@@ -956,7 +1001,7 @@ impl Core {
             return ApproveOutcome::CallerChanged;
         }
         if !Self::allowed(&cfg, &caller, &name) {
-            let _ = self.audit_for(
+            let _ = self.audit_for_nowait(
                 AuditEvent::new("acl_denied")
                     .request(id)
                     .secret(&name)
@@ -999,6 +1044,7 @@ impl Core {
                             .source(source.ip()),
                         &caller,
                     )
+                    .await
                     .is_err()
                 {
                     self.conclude(id, tx, Outcome::Internal);
@@ -1014,7 +1060,7 @@ impl Core {
                     ack,
                 });
                 if sent.is_err() {
-                    let _ = self.audit_for(
+                    let _ = self.audit_for_nowait(
                         AuditEvent::new("aborted")
                             .request(id)
                             .secret(&name)
@@ -1042,6 +1088,7 @@ impl Core {
                             .source(source.ip()),
                         &caller,
                     )
+                    .await
                     .is_ok();
                 if !audited {
                     // Do not grant further guesses we cannot record.
@@ -1067,7 +1114,7 @@ impl Core {
             }
             Ok(Err(StoreError::NoSuchSecret)) => {
                 tracing::warn!("secret {name:?} is configured but missing from the store");
-                let _ = self.audit_for(
+                let _ = self.audit_for_nowait(
                     AuditEvent::new("decrypt_failed")
                         .request(id)
                         .secret(&name)
@@ -1080,7 +1127,7 @@ impl Core {
             }
             Ok(Err(e)) => {
                 tracing::error!("store error: {e}");
-                let _ = self.audit_for(
+                let _ = self.audit_for_nowait(
                     AuditEvent::new("decrypt_failed")
                         .request(id)
                         .secret(&name)

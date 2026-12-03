@@ -319,13 +319,16 @@ async fn handle_admin(core: Arc<Core>, stream: UnixStream, peer: Arc<dyn PeerCre
 }
 
 async fn admin_dispatch(core: &Arc<Core>, req: &Request) -> Result<Value, RpcError> {
-    let audited = core
-        .audit(
-            &crate::audit::AuditEvent::new("admin_action")
-                .outcome(&req.method)
-                .detail("admin socket"),
-        )
-        .is_ok();
+    let ev = crate::audit::AuditEvent::new("admin_action")
+        .outcome(&req.method)
+        .detail("admin socket");
+    // Listing and approving wait for required remote sinks to acknowledge;
+    // a deny does not wait (its result does not change what happens).
+    let audited = if req.method == "admin.deny" {
+        core.audit_nowait(&ev).is_ok()
+    } else {
+        core.audit(&ev).await.is_ok()
+    };
     // Fail closed: listing and approving need a working audit log. Denying is
     // the fail-safe direction, so it proceeds and reports the gap instead.
     if !audited && req.method != "admin.deny" {
@@ -339,7 +342,7 @@ async fn admin_dispatch(core: &Arc<Core>, req: &Request) -> Result<Value, RpcErr
         "admin.deny" => {
             let p: AdminDenyParams = serde_json::from_value(req.params.clone())
                 .map_err(|_| RpcError::new(ErrorKind::InvalidParams))?;
-            match core.deny(&p.request_id, Source::Admin) {
+            match core.deny(&p.request_id, Source::Admin).await {
                 DenyOutcome::Denied => Ok(json!({ "ok": true })),
                 DenyOutcome::DeniedUnaudited => Ok(json!({
                     "ok": true,

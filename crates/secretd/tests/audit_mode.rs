@@ -69,3 +69,71 @@ fn symlinked_audit_path_is_refused() {
     std::os::unix::fs::symlink(&target, &link).unwrap();
     assert!(Audit::open(&link).is_err());
 }
+
+fn read_lines(p: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(p)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn chain_head_survives_restart() {
+    use secret_proto::auditchain::{verify_log, GENESIS};
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("audit.jsonl");
+    {
+        let a = Audit::open(&p).unwrap();
+        a.log(&AuditEvent::new("request_received")).unwrap();
+        a.log(&AuditEvent::new("notified")).unwrap();
+    }
+    // Restart: the head is recovered from the last line.
+    let a = Audit::open(&p).unwrap();
+    assert_eq!(a.head().seq, 2);
+    a.log(&AuditEvent::new("timeout")).unwrap();
+    let lines = read_lines(&p);
+    let r = verify_log(lines.iter().map(String::as_str));
+    assert!(r.ok(), "{:?}", r.findings);
+    assert_eq!(r.head().unwrap().seq, 3);
+    assert_eq!(r.first_prev.as_deref(), Some(GENESIS));
+}
+
+#[test]
+fn chain_continues_across_sighup_rotation_and_restart() {
+    use secret_proto::auditchain::verify_log;
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("audit.jsonl");
+    let rotated = d.path().join("audit.jsonl.1");
+    let a = Audit::open(&p).unwrap();
+    a.log(&AuditEvent::new("request_received")).unwrap();
+    a.log(&AuditEvent::new("notified")).unwrap();
+    std::fs::rename(&p, &rotated).unwrap();
+    a.reopen().unwrap();
+    a.log(&AuditEvent::new("timeout")).unwrap();
+
+    // The first line of the new file links to the last line of the old one.
+    let old = read_lines(&rotated);
+    let new = read_lines(&p);
+    assert_eq!(new.len(), 1);
+    let (seq, prev) = secret_proto::auditchain::chain_fields(new[0].as_bytes()).unwrap();
+    assert_eq!(seq, 3);
+    assert_eq!(prev, secret_proto::auditchain::hash_line(old[1].as_bytes()));
+    let all: Vec<&str> = old.iter().chain(new.iter()).map(String::as_str).collect();
+    assert!(verify_log(all).ok());
+
+    // Rotated, then restarted before anything was written: the head comes
+    // from `<path>.1`.
+    drop(a);
+    std::fs::rename(&rotated, d.path().join("audit.jsonl.2")).unwrap();
+    std::fs::rename(&p, &rotated).unwrap();
+    let a = Audit::open(&p).unwrap();
+    assert_eq!(a.head().seq, 3);
+    a.log(&AuditEvent::new("denied")).unwrap();
+    let mut all = read_lines(&d.path().join("audit.jsonl.2"));
+    all.extend(read_lines(&rotated));
+    all.extend(read_lines(&p));
+    let r = verify_log(all.iter().map(String::as_str));
+    assert!(r.ok(), "{:?}", r.findings);
+    assert_eq!(r.head().unwrap().seq, 4);
+}
