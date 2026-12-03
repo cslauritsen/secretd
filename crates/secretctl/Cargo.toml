@@ -21,3 +21,5 @@ rpassword = "7"
 
 [dev-dependencies]
 tempfile.workspace = true
+serde_json.workspace = true
+secret-proto = { path = "../secret-proto", features = ["server", "audit"] }

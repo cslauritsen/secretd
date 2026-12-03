@@ -18,14 +18,27 @@ pub fn run(cli: &Cli) -> Result<()> {
 
     // Files referenced by the configuration.
     let mut secret_files = vec![(
-        "approval.oidc.client_secret_file",
+        "approval.oidc.client_secret_file".to_string(),
         &cfg.approval.oidc.client_secret_file,
     )];
     if let Some(p) = &cfg.notify.auth_token_file {
-        secret_files.push(("notify.auth_token_file", p));
+        secret_files.push(("notify.auth_token_file".into(), p));
     }
     if let Some(p) = &cfg.notify.hmac_secret_file {
-        secret_files.push(("notify.hmac_secret_file", p));
+        secret_files.push(("notify.hmac_secret_file".into(), p));
+    }
+    // Audit sink keys: whoever reads one can forge deliveries and acks.
+    for r in &cfg.audit.remote {
+        secret_files.push((
+            format!("audit.remote[{}].hmac_secret_file", r.name),
+            &r.hmac_secret_file,
+        ));
+    }
+    for a in &cfg.audit.alert {
+        secret_files.push((
+            format!("audit.alert[{}].hmac_secret_file", a.name),
+            &a.hmac_secret_file,
+        ));
     }
     let socket_gid = cfg.daemon.socket_group.as_deref().and_then(|g| {
         secret_proto::config::NameResolver::gid(&secret_proto::config::SystemResolver, g)
@@ -95,6 +108,13 @@ pub fn run(cli: &Cli) -> Result<()> {
             "approval.oidc.issuer is {:?}, not Google",
             cfg.approval.oidc.issuer
         ));
+    }
+    if cfg.audit.remote.is_empty() {
+        warnings.push(
+            "no [[audit.remote]] sink: the local audit log is the only copy, and root on this \
+             host can edit it undetectably"
+                .into(),
+        );
     }
     if cfg.secrets.is_empty() {
         warnings.push("no [[secret]] entries configured".into());

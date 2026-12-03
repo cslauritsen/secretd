@@ -457,3 +457,201 @@ fn check_config_flags_credentials_readable_by_the_socket_group() {
     ok(&o);
     assert!(String::from_utf8_lossy(&o.stdout).contains("client socket group"));
 }
+
+#[test]
+fn check_config_flags_audit_keys_readable_by_the_socket_group() {
+    use std::os::unix::fs::MetadataExt;
+    let e = Env::new();
+    std::fs::write(e.path("audit.key"), "k\n").unwrap();
+    std::fs::set_permissions(e.path("audit.key"), std::fs::Permissions::from_mode(0o400)).unwrap();
+    let gid = std::fs::metadata(e.path("audit.key")).unwrap().gid();
+    let group = std::process::Command::new("getent")
+        .args(["group", &gid.to_string()])
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|s| s.split(':').next().map(str::to_string))
+        .filter(|s| !s.is_empty());
+    let Some(group) = group else {
+        eprintln!("cannot resolve group name; skipping");
+        return;
+    };
+    let cfg = std::fs::read_to_string(e.path("config.toml"))
+        .unwrap()
+        .replace(
+            "[daemon]\n",
+            &format!("[daemon]\nsocket_group = \"{group}\"\n"),
+        );
+    let cfg = format!(
+        "{cfg}\n[[audit.remote]]\nname = \"offbox\"\nurl = \"https://audit.example.net/ingest\"\nhmac_secret_file = \"{}\"\nrequired = true\n",
+        e.path("audit.key").display()
+    );
+    std::fs::write(e.path("config.toml"), cfg).unwrap();
+    let o = e.run(&["check-config"], None);
+    ok(&o);
+    let out = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(
+        !out.contains("audit.remote[offbox].hmac_secret_file"),
+        "{out}"
+    );
+    assert!(!out.contains("no [[audit.remote]]"));
+    std::fs::set_permissions(e.path("audit.key"), std::fs::Permissions::from_mode(0o440)).unwrap();
+    let o = e.run(&["check-config"], None);
+    ok(&o);
+    let out = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(
+        out.contains("audit.remote[offbox].hmac_secret_file")
+            && out.contains("client socket group"),
+        "{out}"
+    );
+}
+
+mod audit_verify {
+    use super::*;
+    use secret_proto::auditchain::{hash_line, ReceiverEntry, GENESIS};
+
+    fn chain(n: u64) -> Vec<String> {
+        let mut prev = GENESIS.to_string();
+        (1..=n)
+            .map(|seq| {
+                let l = format!(
+                    r#"{{"ts":"2026-01-01T00:00:00Z","event":"released","secret_name":"s{seq}","outcome":"released","seq":{seq},"prev":"{prev}"}}"#
+                );
+                prev = hash_line(l.as_bytes());
+                l
+            })
+            .collect()
+    }
+
+    fn write_lines(p: &Path, lines: &[String]) {
+        let mut t = lines.join("\n");
+        t.push('\n');
+        std::fs::write(p, t).unwrap();
+    }
+
+    fn receiver(p: &Path, lines: &[String]) {
+        let v: Vec<String> = lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                serde_json::to_string(&ReceiverEntry {
+                    received_at: "t".into(),
+                    seq: Some(i as u64 + 1),
+                    hash: Some(hash_line(l.as_bytes())),
+                    line: Some(l.clone()),
+                    anomaly: None,
+                    detail: None,
+                })
+                .unwrap()
+            })
+            .collect();
+        write_lines(p, &v);
+    }
+
+    fn verify(e: &Env, args: &[&str]) -> (bool, String) {
+        let o = e.run(&[&["audit-verify"], args].concat(), None);
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stdout).to_string(),
+        )
+    }
+
+    #[test]
+    fn clean_log_and_receiver_agree() {
+        let e = Env::new();
+        let c = chain(6);
+        write_lines(&e.path("a.1"), &c[..3]);
+        write_lines(&e.path("a"), &c[3..]);
+        receiver(&e.path("r"), &c);
+        let a1 = e.path("a.1").display().to_string();
+        let a = e.path("a").display().to_string();
+        let r = e.path("r").display().to_string();
+        let (ok, out) = verify(&e, &[&a1, &a, "--receiver-log", &r]);
+        assert!(ok, "{out}");
+        assert!(
+            out.contains("local chain: intact") && out.contains("agrees"),
+            "{out}"
+        );
+        // Only the current file: the link to the rotated one is noted, and
+        // the receiver's older entries are counted as rotated away.
+        let (ok, out) = verify(&e, &[&a, "--receiver-log", &r]);
+        assert!(ok, "{out}");
+        assert!(
+            out.contains("starts at seq 4") && out.contains("rotated away"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn tampering_is_reported() {
+        let e = Env::new();
+        let c = chain(5);
+        receiver(&e.path("r"), &c);
+        let a = e.path("a").display().to_string();
+        let r = e.path("r").display().to_string();
+
+        // Modified middle line.
+        let mut t = c.clone();
+        t[1] = t[1].replace("\"s2\"", "\"sX\"");
+        write_lines(&e.path("a"), &t);
+        let (ok, out) = verify(&e, &[&a]);
+        assert!(!ok);
+        assert!(out.contains("prev does not match"), "{out}");
+        let (_, out) = verify(&e, &[&a, "--receiver-log", &r]);
+        assert!(
+            out.contains("ALTERED locally") && out.contains("seq 2"),
+            "{out}"
+        );
+
+        // Removed line.
+        let mut t = c.clone();
+        t.remove(2);
+        write_lines(&e.path("a"), &t);
+        let (ok, out) = verify(&e, &[&a, "--receiver-log", &r]);
+        assert!(!ok);
+        assert!(
+            out.contains("seq gap") && out.contains("MISSING locally"),
+            "{out}"
+        );
+
+        // Reordered lines.
+        let mut t = c.clone();
+        t.swap(3, 4);
+        write_lines(&e.path("a"), &t);
+        let (ok, out) = verify(&e, &[&a]);
+        assert!(!ok);
+        assert!(out.contains("reordered"), "{out}");
+
+        // Last line altered: the chain alone cannot see it, the receiver can.
+        let mut t = c.clone();
+        t[4] = t[4].replace("\"s5\"", "\"sX\"");
+        write_lines(&e.path("a"), &t);
+        let (ok, _) = verify(&e, &[&a]);
+        assert!(ok);
+        let (ok, out) = verify(&e, &[&a, "--receiver-log", &r]);
+        assert!(!ok);
+        assert!(
+            out.contains("ALTERED locally") && out.contains("seq 5"),
+            "{out}"
+        );
+
+        // Truncated and re-chained from scratch by someone with root: the
+        // local chain is self-consistent, the receiver disagrees.
+        let mut forged = chain(5);
+        forged[2] = forged[2].replace("released", "denied");
+        let mut prev = GENESIS.to_string();
+        for l in forged.iter_mut() {
+            let v: serde_json::Value = serde_json::from_str(l).unwrap();
+            let mut v = v;
+            v["prev"] = prev.clone().into();
+            *l = serde_json::to_string(&v).unwrap();
+            prev = hash_line(l.as_bytes());
+        }
+        write_lines(&e.path("a"), &forged);
+        let (ok, out) = verify(&e, &[&a]);
+        assert!(ok, "rewritten chain is internally consistent: {out}");
+        let (ok, out) = verify(&e, &[&a, "--receiver-log", &r]);
+        assert!(!ok);
+        assert!(out.contains("ALTERED locally"), "{out}");
+    }
+}
