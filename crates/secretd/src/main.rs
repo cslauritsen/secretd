@@ -114,7 +114,8 @@ async fn run() -> Result<()> {
     };
     runtime::drop_privileges(&cfg.daemon.user).context("dropping privileges")?;
 
-    let audit = Audit::open(&cfg.daemon.audit_log)
+    let sinks = secretd::audit_remote::build_sinks(&cfg.audit).context("setting up audit sinks")?;
+    let audit = Audit::open_with(&cfg.daemon.audit_log, cfg.audit.file.required, sinks)
         .with_context(|| format!("opening audit log {}", cfg.daemon.audit_log.display()))?;
     let notifier = HttpNotifier::new(&cfg.notify).context("setting up notifier")?;
     let client_secret =

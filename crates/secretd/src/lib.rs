@@ -5,6 +5,7 @@
 
 pub mod approval;
 pub mod audit;
+pub mod audit_remote;
 pub mod core;
 pub mod notify;
 pub mod notify_http;
