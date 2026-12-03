@@ -24,6 +24,8 @@ struct RawConfig {
     limits: LimitsCfg,
     notify: NotifyCfg,
     approval: RawApproval,
+    #[serde(default)]
+    audit: AuditCfg,
     #[serde(default, rename = "secret")]
     secrets: Vec<RawSecret>,
 }
@@ -221,6 +223,220 @@ fn default_priority() -> String {
     "high".into()
 }
 
+/// Optional `[audit]` section: where audit lines go besides the local file.
+/// Without it the daemon behaves as before (local file, required).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AuditCfg {
+    /// The local file (`daemon.audit_log`).
+    pub file: AuditFileCfg,
+    /// Off-box sinks that store a copy and return a signed acknowledgement.
+    pub remote: Vec<AuditRemoteCfg>,
+    /// Fire-and-forget alert webhooks (never required).
+    pub alert: Vec<AuditAlertCfg>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AuditFileCfg {
+    /// A failed local write fails the actions that fail closed.
+    pub required: bool,
+}
+
+impl Default for AuditFileCfg {
+    fn default() -> Self {
+        AuditFileCfg { required: true }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditRemoteCfg {
+    /// Label for logs (default `remote<N>`).
+    #[serde(default)]
+    pub name: String,
+    pub url: String,
+    /// HMAC-SHA256 key for request signatures and ack verification.
+    pub hmac_secret_file: PathBuf,
+    /// Whether an unacknowledged line fails the actions that fail closed.
+    /// No default: the choice must be explicit.
+    pub required: bool,
+    /// Per HTTP attempt.
+    #[serde(default = "default_audit_timeout")]
+    pub timeout_secs: u64,
+    #[serde(default = "default_attempts")]
+    pub attempts: u32,
+    #[serde(default = "default_audit_backoff")]
+    pub backoff_ms: u64,
+    /// Longest a required event waits for its ack before the action fails.
+    #[serde(default = "default_ack_timeout")]
+    pub ack_timeout_secs: u64,
+    /// Lines waiting for delivery; beyond it best-effort lines are dropped
+    /// (declared as a gap) and required ones fail immediately.
+    #[serde(default = "default_queue_size")]
+    pub queue_size: usize,
+    /// Lines per POST.
+    #[serde(default = "default_max_batch")]
+    pub max_batch: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditAlertCfg {
+    #[serde(default)]
+    pub name: String,
+    pub url: String,
+    pub hmac_secret_file: PathBuf,
+    /// Events that trigger an alert. `decrypt_failed` is a failed approval
+    /// attempt (wrong passphrase).
+    #[serde(default = "default_alert_events")]
+    pub events: Vec<String>,
+    #[serde(default = "default_notify_timeout")]
+    pub timeout_secs: u64,
+    #[serde(default = "default_attempts")]
+    pub attempts: u32,
+    #[serde(default = "default_backoff")]
+    pub backoff_ms: u64,
+    #[serde(default = "default_alert_queue")]
+    pub queue_size: usize,
+}
+
+fn default_audit_timeout() -> u64 {
+    5
+}
+fn default_audit_backoff() -> u64 {
+    200
+}
+fn default_ack_timeout() -> u64 {
+    10
+}
+fn default_queue_size() -> usize {
+    1024
+}
+fn default_max_batch() -> usize {
+    64
+}
+fn default_alert_queue() -> usize {
+    256
+}
+fn default_alert_events() -> Vec<String> {
+    vec!["released".into(), "decrypt_failed".into()]
+}
+
+/// Audit event names (for validating `audit.alert.events`).
+pub const AUDIT_EVENTS: &[&str] = &[
+    "request_received",
+    "acl_denied",
+    "rate_limited",
+    "notified",
+    "notify_failed",
+    "approve_attempt",
+    "approved",
+    "denied",
+    "timeout",
+    "client_disconnected",
+    "decrypt_failed",
+    "released",
+    "caller_changed",
+    "aborted",
+    "admin_action",
+];
+
+fn check_sink_url(label: &str, url: &str, warnings: &mut Vec<String>) -> Result<(), ConfigError> {
+    let u = url::Url::parse(url).map_err(|_| ConfigError(format!("{label}.url is invalid")))?;
+    match u.scheme() {
+        "https" => Ok(()),
+        "http" => {
+            if !issuer_is_loopback(&u) {
+                warnings.push(format!(
+                    "{label}.url uses plain http to a non-loopback host: audit metadata travels \
+                     unencrypted (integrity is still protected by the HMAC)"
+                ));
+            }
+            Ok(())
+        }
+        _ => err(format!("{label}.url must be an http(s) URL")),
+    }
+}
+
+fn valid_sink_name(n: &str) -> bool {
+    !n.is_empty()
+        && n.len() <= 64
+        && n.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+impl AuditCfg {
+    fn validate(&mut self, warnings: &mut Vec<String>) -> Result<(), ConfigError> {
+        let mut names: Vec<String> = Vec::new();
+        for (i, r) in self.remote.iter_mut().enumerate() {
+            if r.name.is_empty() {
+                r.name = format!("remote{i}");
+            }
+            let label = format!("audit.remote[{}]", r.name);
+            if !valid_sink_name(&r.name) {
+                return err(format!(
+                    "{label}: name must be [A-Za-z0-9._-], at most 64 bytes"
+                ));
+            }
+            check_sink_url(&label, &r.url, warnings)?;
+            if r.timeout_secs == 0
+                || r.attempts == 0
+                || r.ack_timeout_secs == 0
+                || r.queue_size == 0
+                || r.max_batch == 0
+            {
+                return err(format!(
+                    "{label}: timeout_secs, attempts, ack_timeout_secs, queue_size and max_batch must be non-zero"
+                ));
+            }
+            if r.max_batch > 1024 {
+                return err(format!("{label}: max_batch must be at most 1024"));
+            }
+            names.push(r.name.clone());
+        }
+        for (i, a) in self.alert.iter_mut().enumerate() {
+            if a.name.is_empty() {
+                a.name = format!("alert{i}");
+            }
+            let label = format!("audit.alert[{}]", a.name);
+            if !valid_sink_name(&a.name) {
+                return err(format!(
+                    "{label}: name must be [A-Za-z0-9._-], at most 64 bytes"
+                ));
+            }
+            check_sink_url(&label, &a.url, warnings)?;
+            if a.timeout_secs == 0 || a.attempts == 0 || a.queue_size == 0 {
+                return err(format!(
+                    "{label}: timeout_secs, attempts and queue_size must be non-zero"
+                ));
+            }
+            if let Some(e) = a
+                .events
+                .iter()
+                .find(|e| !AUDIT_EVENTS.contains(&e.as_str()))
+            {
+                return err(format!("{label}: unknown event {e:?}"));
+            }
+            names.push(a.name.clone());
+        }
+        let mut sorted = names.clone();
+        sorted.sort();
+        sorted.dedup();
+        if sorted.len() != names.len() {
+            return err("audit sink names must be unique");
+        }
+        if !self.file.required && !self.remote.iter().any(|r| r.required) {
+            warnings.push(
+                "audit.file.required = false and no required audit.remote: actions that \
+                 normally fail closed proceed even when nothing was recorded"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
 /// An IP network for `trusted_proxies`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cidr {
@@ -331,6 +547,7 @@ pub struct Config {
     pub limits: LimitsCfg,
     pub notify: NotifyCfg,
     pub approval: ApprovalCfg,
+    pub audit: AuditCfg,
     pub secrets: Vec<SecretAcl>,
     /// Non-fatal findings from validation.
     pub warnings: Vec<String>,
@@ -364,8 +581,9 @@ impl Config {
     /// Parse and validate configuration text. Does not touch the filesystem
     /// other than canonicalising `allow_exes` entries that exist.
     pub fn parse(text: &str, resolver: &dyn NameResolver) -> Result<Config, ConfigError> {
-        let raw: RawConfig = toml::from_str(text).map_err(|e| ConfigError(e.to_string()))?;
+        let mut raw: RawConfig = toml::from_str(text).map_err(|e| ConfigError(e.to_string()))?;
         let mut warnings = Vec::new();
+        raw.audit.validate(&mut warnings)?;
 
         // daemon
         let d = &raw.daemon;
@@ -473,6 +691,22 @@ impl Config {
             || a.max_login_starts_per_min == 0
         {
             return err("approval connection limits and timeouts must be non-zero");
+        }
+
+        // An HTTP approval waits for up to three acks (approve_attempt,
+        // approved, released) plus one unseal inside one HTTP request.
+        if let Some(r) = raw
+            .audit
+            .remote
+            .iter()
+            .filter(|r| r.required)
+            .find(|r| 3 * r.ack_timeout_secs + 5 > a.request_timeout_secs)
+        {
+            warnings.push(format!(
+                "audit.remote[{}].ack_timeout_secs = {}: a slow sink can push an HTTP approval past \
+                 approval.request_timeout_secs = {} (keep 3 x ack_timeout_secs + unseal time below it)",
+                r.name, r.ack_timeout_secs, a.request_timeout_secs
+            ));
         }
 
         let o = &a.oidc;
@@ -616,6 +850,7 @@ impl Config {
                 request_timeout_secs: a.request_timeout_secs,
                 oidc,
             },
+            audit: raw.audit,
             secrets,
             warnings,
         })
@@ -737,6 +972,46 @@ owner_emails = ["Owner@Example.com"]
 
     fn parse(extra: &str) -> Result<Config, ConfigError> {
         Config::parse(&format!("{BASE}\n{extra}"), &R)
+    }
+
+    #[test]
+    fn audit_section() {
+        let c = parse("").unwrap();
+        assert!(c.audit.file.required && c.audit.remote.is_empty() && c.audit.alert.is_empty());
+        let c = parse(
+            "[audit.file]\nrequired = true\n[[audit.remote]]\nurl = 'https://a.example/x'\n\
+             hmac_secret_file = '/k'\nrequired = true\n[[audit.alert]]\nurl = 'https://h.example/y'\n\
+             hmac_secret_file = '/k2'\n",
+        )
+        .unwrap();
+        assert_eq!(c.audit.remote[0].name, "remote0");
+        assert_eq!(c.audit.remote[0].queue_size, 1024);
+        assert_eq!(c.audit.alert[0].events, vec!["released", "decrypt_failed"]);
+        // `required` must be explicit; unknown keys are rejected.
+        assert!(parse("[[audit.remote]]\nurl = 'https://a/x'\nhmac_secret_file = '/k'\n").is_err());
+        assert!(parse("[audit]\nbogus = 1\n").is_err());
+        assert!(parse(
+            "[[audit.remote]]\nurl = 'https://a/x'\nhmac_secret_file = '/k'\nrequired = true\nbogus = 1\n"
+        )
+        .is_err());
+        assert!(parse(
+            "[[audit.alert]]\nurl = 'https://a/x'\nhmac_secret_file = '/k'\nevents = ['nope']\n"
+        )
+        .is_err());
+        assert!(parse(
+            "[[audit.remote]]\nurl = 'ftp://a/x'\nhmac_secret_file = '/k'\nrequired = false\n"
+        )
+        .is_err());
+        let c = parse(
+            "[[audit.remote]]\nurl = 'https://a/x'\nhmac_secret_file = '/k'\nrequired = true\nack_timeout_secs = 20\n",
+        )
+        .unwrap();
+        assert!(c
+            .warnings
+            .iter()
+            .any(|w| w.contains("ack_timeout_secs = 20")));
+        let c = parse("[audit.file]\nrequired = false\n").unwrap();
+        assert!(c.warnings.iter().any(|w| w.contains("fail closed")));
     }
 
     #[test]

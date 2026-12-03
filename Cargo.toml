@@ -6,6 +6,7 @@ members = [
     "crates/secretd",
     "crates/secretctl",
     "crates/secret",
+    "crates/secret-audit-receiver",
 ]
 
 [workspace.package]

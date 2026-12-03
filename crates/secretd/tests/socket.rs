@@ -183,7 +183,7 @@ async fn waiting_request_does_not_block_other_connections() {
     assert!(r.result.is_some());
     // Finish the first request so the test ends cleanly.
     let n = h.notifier.wait_for(1).await;
-    h.core.deny(&n[0].request_id, admin_src());
+    h.core.deny(&n[0].request_id, admin_src()).await;
     assert_eq!(err_kind(&a.recv().await.unwrap()), "DENIED");
 }
 

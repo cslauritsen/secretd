@@ -10,7 +10,7 @@ name = "secretctl"
 path = "src/main.rs"
 
 [dependencies]
-secret-proto = { path = "../secret-proto", features = ["server"] }
+secret-proto = { path = "../secret-proto", features = ["server", "audit"] }
 anyhow.workspace = true
 clap.workspace = true
 serde_json.workspace = true
@@ -21,3 +21,5 @@ rpassword = "7"
 
 [dev-dependencies]
 tempfile.workspace = true
+serde_json.workspace = true
+secret-proto = { path = "../secret-proto", features = ["server", "audit"] }

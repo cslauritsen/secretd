@@ -91,7 +91,9 @@ a shared-uid host safe; give secrets to dedicated uids.
 | Resource exhaustion of the daemon | approval listener: connection semaphore (64), header-read timeout (10 s), request timeout (30 s), connection lifetime cap; unit: `LimitNOFILE`, `LimitMEMLOCK`, `MemoryMax`, `MemorySwapMax=0`, `TasksMax`; one unseal at a time; maximum scrypt work factor 2^22 |
 | Race between approval and deny/timeout/disconnect | the approver holds the reply channel for the whole unseal; deny of a busy request is refused; a client that gave up makes delivery fail and the owner is told "not released" (audit `aborted`); `released` is only written once the value reached the waiting handler |
 | Approval endpoint abuse | Host pinning, `Secure; HttpOnly; SameSite=Lax; __Host-` cookies, CSRF bound to session and request, strict CSP with per-response nonce, `no-store`, `no-referrer`, `X-Frame-Options: DENY`, constant-time token compare, single-use state/nonce/PKCE, open-redirect-proof `next` |
-| Log leakage | audit log and tracing never contain values, passphrases, tokens or client reasons (asserted in tests) |
+| Log leakage | audit log, remote audit deliveries, alert webhooks and tracing never contain values, passphrases, approval tokens, HMAC keys or client reasons (asserted in tests) |
+| Audit log tampering | every line is hash-chained (`seq`, `prev`), the chain continues across restarts and rotation, `secretctl audit-verify` finds modified, removed, inserted and reordered lines; an optional required remote sink mirrors every line to a receiver on another host, which acknowledges it with a signed ack and flags gaps and chain breaks in its own log |
+| Remote audit outage used to slow the daemon | coalesced rejections are best effort for remote sinks; one request in flight and a bounded queue per sink; waits for acks are bounded by `ack_timeout_secs` and never happen under a lock |
 | Socket access implies file access | the client socket belongs to the dedicated group `secretd-clients`; credential files are `secretd:secretd 0400`, not readable by that group (`secretctl check-config` warns otherwise) |
 | Audit log permissions | the file is `fchmod`ed to 0640 after every open (the unit's `UMask=0077` would otherwise make it 0600) and reopened on SIGHUP for rotation |
 
@@ -119,8 +121,33 @@ systemd sandboxing as shipped.
   handler and was audited as released, and then the write to the client socket fails.
 * **Audit failure policy.** Starting or advancing an approval fails closed when the log cannot be
   written (including refusing `admin.approve`/`admin.pending` and not granting a retry for a
-  `decrypt_failed` that could not be recorded). Denials, caller changes and timeouts proceed because
-  they are the safe direction; the gap is reported (admin reply `warning`, HTTP page, stderr).
+  `decrypt_failed` that could not be recorded) or, with a required remote sink, when the receiver does
+  not acknowledge the line in time. Denials, caller changes and timeouts proceed because they are the
+  safe direction; the gap is reported (admin reply `warning`, HTTP page, stderr). A required remote
+  sink therefore makes the receiver's availability part of the daemon's: while it is down, nothing is
+  released (that is the point); use `required = false` if availability matters more.
+* **The local audit log is not trustworthy against root.** Root on the secretd host can rewrite
+  `audit.jsonl` and recompute the whole hash chain, delete it, or stop the daemon. The chain catches
+  edits by anyone who does not recompute it, and makes a rewrite visible against an off-box copy, but
+  on its own it proves nothing. The trust anchor is `secret-audit-receiver` on **another machine**
+  (with its log on append-only storage, e.g. `chattr +a`, and its own alerting). Without a remote
+  sink, `secretctl check-config` warns.
+* **What the receiver does and does not give.** Detection, not prevention. The HMAC key is on the
+  secretd host, so root there can forge deliveries and acks of its own. It cannot change what the
+  receiver already stored, and anything it sends afterwards must continue from the receiver's last seq
+  and hash or appear as a gap, chain mismatch or rewind in the receiver's log. Lines produced while an
+  attacker controls the daemon may simply never be sent; the receiver then sees the stream stop or a
+  gap, which is the signal to investigate. `secretctl audit-verify --receiver-log` shows exactly which
+  lines differ. The last local line has no successor, so only the receiver comparison can show that it
+  was altered. Lines dropped by a non-required sink (outage, full queue) are declared as gaps; they
+  are reported, not hidden.
+* **A live root attacker is out of scope for audit.** Someone who is root while a secret is released
+  can read it from the daemon's or the client's memory (or from the client socket) regardless of what
+  the audit log says; the log records that a release happened, not where the value went afterwards.
+  The store passphrase also passes through the daemon (HTTP form body or admin socket, then the
+  unseal) on every approval: root on the host at that moment can capture it and decrypt the whole
+  store offline. Tamper evidence helps to notice and reconstruct such an incident afterwards; it does
+  not prevent it.
 * **Half-close cancels the request.** The daemon treats read-EOF on the client socket as "client
   gone". A client that sends its request and then `shutdown(SHUT_WR)` cancels it (approval URL: 410).
   Clients must keep the connection fully open until the answer arrives.
@@ -162,10 +189,19 @@ systemd sandboxing as shipped.
   terminal approval commands need root (admin socket). A root run of the store commands chowns the file
   to the daemon user and says so.
 * Rotate the audit log with `mv audit.jsonl audit.jsonl.1 && systemctl reload secretd`; SIGHUP reopens
-  the file (mode 0640).
+  the file (mode 0640) and the hash chain continues into the new file. With logrotate use
+  `delaycompress` so `audit.jsonl.1` stays readable (a restart right after rotation reads the chain
+  head from it).
 * Use a high-entropy store passphrase kept in a password manager: it is the decryption key, and
   scrypt cost is about 1 second per guess on this machine class.
 * Treat the ntfy topic as semi-secret; prefer an access-controlled topic.
 * Back up `/var/lib/secretd/store.age` freely (it is encrypted) but not the config's token files.
+* Run `secret-audit-receiver` on a different host, behind TLS, with its log on append-only storage and
+  `--alert-cmd` wired to something that pages you; configure it as `[[audit.remote]] required = true`.
+  The shared key (`/etc/secretd/audit-remote.key`) is `secretd:secretd 0400`. Periodically run
+  `secretctl audit-verify audit.jsonl.1 audit.jsonl --receiver-log received.jsonl` (on the receiver
+  host, with copies of the local files) and treat any finding as an incident.
+* Optional: an `[[audit.alert]]` webhook (Home Assistant automation or similar) for a phone push on
+  every `released` and every wrong passphrase (`decrypt_failed`).
 * Review `/var/log/secretd/audit.jsonl` for `acl_denied`, `rate_limited`, `caller_changed` and
   `admin_action` events with `oidc_rejected`.

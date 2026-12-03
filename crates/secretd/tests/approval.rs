@@ -317,7 +317,9 @@ async fn wrong_or_missing_token_is_rejected() {
         w.get(&path_of(&n.approval_url), Some(&sess)).await.status,
         200
     );
-    w.h.core.deny(&n.request_id, secretd::core::Source::Admin);
+    w.h.core
+        .deny(&n.request_id, secretd::core::Source::Admin)
+        .await;
     assert_eq!(err_kind(&conn.recv().await.unwrap()), "DENIED");
 }
 
@@ -426,8 +428,12 @@ async fn csrf_is_required_and_bound_to_request_and_session() {
         )
         .await;
     assert_eq!(r.status, 303);
-    w.h.core.deny(&n1.request_id, secretd::core::Source::Admin);
-    w.h.core.deny(&n2.request_id, secretd::core::Source::Admin);
+    w.h.core
+        .deny(&n1.request_id, secretd::core::Source::Admin)
+        .await;
+    w.h.core
+        .deny(&n2.request_id, secretd::core::Source::Admin)
+        .await;
     let _ = (c1.recv().await, c2.recv().await);
 }
 
@@ -563,7 +569,9 @@ async fn notification_retries_then_succeeds() {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     assert_eq!(w.ntfy.received().len(), 3);
-    w.h.core.deny(&n.request_id, secretd::core::Source::Admin);
+    w.h.core
+        .deny(&n.request_id, secretd::core::Source::Admin)
+        .await;
     assert_eq!(err_kind(&conn.recv().await.unwrap()), "DENIED");
 }
 
@@ -596,7 +604,9 @@ async fn webhook_mode_posts_signed_json() {
     assert_eq!(v["reason_source"], "client-supplied, untrusted");
     assert_eq!(v["approval_url"], n.approval_url);
     assert!(!m.text().contains("hunter2"));
-    w.h.core.deny(&n.request_id, secretd::core::Source::Admin);
+    w.h.core
+        .deny(&n.request_id, secretd::core::Source::Admin)
+        .await;
     let _ = conn.recv().await;
 }
 
@@ -628,6 +638,8 @@ async fn hostile_reason_and_cmdline_are_sanitised() {
     assert!(page.body.contains("&lt;script&gt;"));
     assert!(!page.body.contains('\u{202E}'));
     let n = notification_from_click(&click);
-    w.h.core.deny(&n.request_id, secretd::core::Source::Admin);
+    w.h.core
+        .deny(&n.request_id, secretd::core::Source::Admin)
+        .await;
     let _ = conn.recv().await;
 }

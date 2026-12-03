@@ -225,3 +225,169 @@ impl MockOidc {
             .unwrap()
     }
 }
+
+// ------------------------------------------------------- audit receiver
+
+/// How the mock audit receiver answers deliveries that contain a record with
+/// `seq >= fail_from_seq` (earlier ones are always answered correctly).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecvMode {
+    Ok,
+    /// HTTP 500.
+    Down,
+    /// Answer correctly, but only after this many milliseconds.
+    Slow(u64),
+    /// Correct ack, signed with the wrong key.
+    BadSig,
+    /// Correctly signed ack naming the wrong seq.
+    WrongSeq,
+}
+
+pub struct RecvState {
+    pub rx: secret_audit_receiver::Receiver,
+    pub mode: Mutex<RecvMode>,
+    pub fail_from_seq: Mutex<u64>,
+    pub received: Mutex<Vec<Received>>,
+}
+
+/// The reference receiver behind an HTTP server, with failure injection.
+pub struct MockAuditReceiver {
+    pub url: String,
+    pub log: std::path::PathBuf,
+    pub state: Arc<RecvState>,
+    _dir: tempfile::TempDir,
+}
+
+pub const AUDIT_KEY: &str = "hmac-key-value";
+
+impl MockAuditReceiver {
+    pub async fn start(mode: RecvMode) -> MockAuditReceiver {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("receiver.jsonl");
+        let rx = secret_audit_receiver::Receiver::open(
+            &log,
+            zeroize::Zeroizing::new(AUDIT_KEY.to_string()),
+        )
+        .unwrap();
+        let state = Arc::new(RecvState {
+            rx,
+            mode: Mutex::new(mode),
+            fail_from_seq: Mutex::new(0),
+            received: Mutex::new(Vec::new()),
+        });
+        async fn handler(
+            State(st): State<Arc<RecvState>>,
+            headers: HeaderMap,
+            body: axum::body::Bytes,
+        ) -> axum::response::Response {
+            use secret_proto::auditchain::{self, Ack, Delivery};
+            let hm = headers
+                .iter()
+                .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+                .collect();
+            st.received.lock().unwrap().push(Received {
+                headers: hm,
+                body: body.to_vec(),
+            });
+            let max_seq = serde_json::from_slice::<Delivery>(&body)
+                .ok()
+                .and_then(|d| d.records.iter().map(|r| r.seq).max())
+                .unwrap_or(0);
+            let mode = if max_seq >= *st.fail_from_seq.lock().unwrap() {
+                *st.mode.lock().unwrap()
+            } else {
+                RecvMode::Ok
+            };
+            match mode {
+                RecvMode::Down => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                RecvMode::Slow(ms) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await
+                }
+                _ => {}
+            }
+            let sig = headers
+                .get("x-secretd-signature")
+                .and_then(|v| v.to_str().ok());
+            let (mut ack, mut ack_sig) = match st.rx.ingest(&body, sig) {
+                Ok((a, s, _)) => (a, s),
+                Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
+            };
+            match mode {
+                RecvMode::BadSig => ack_sig = auditchain::sign_ack(b"wrong-key", &ack),
+                RecvMode::WrongSeq => {
+                    let mut a: Ack = serde_json::from_slice(&ack).unwrap();
+                    a.seq = a.seq.saturating_sub(1);
+                    ack = serde_json::to_vec(&a).unwrap();
+                    ack_sig = auditchain::sign_ack(AUDIT_KEY.as_bytes(), &ack);
+                }
+                _ => {}
+            }
+            (StatusCode::OK, [("x-secretd-signature", ack_sig)], ack).into_response()
+        }
+        let app = Router::new()
+            .route("/ingest", post(handler))
+            .with_state(state.clone());
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(l, app).await.unwrap();
+        });
+        MockAuditReceiver {
+            url: format!("http://{addr}/ingest"),
+            log,
+            state,
+            _dir: dir,
+        }
+    }
+
+    /// From now on, deliveries reaching `seq` get `mode`.
+    pub fn fail_from(&self, seq: u64, mode: RecvMode) {
+        *self.state.fail_from_seq.lock().unwrap() = seq;
+        *self.state.mode.lock().unwrap() = mode;
+    }
+
+    pub fn received(&self) -> Vec<Received> {
+        self.state.received.lock().unwrap().clone()
+    }
+
+    pub fn log_text(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    /// Seqs stored by the receiver.
+    pub fn stored_seqs(&self) -> Vec<u64> {
+        self.log_text()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter_map(|v| v["seq"].as_u64())
+            .collect()
+    }
+
+    /// TOML for a `[[audit.remote]]` block pointing at this receiver.
+    /// Keys in `extra` replace the defaults used here.
+    pub fn config(&self, required: bool, extra: &str) -> String {
+        let defaults = [
+            "timeout_secs = 1",
+            "attempts = 2",
+            "backoff_ms = 10",
+            "ack_timeout_secs = 2",
+        ];
+        let overridden = |d: &str| {
+            let key = d.split(' ').next().unwrap();
+            extra
+                .lines()
+                .any(|l| l.split('=').next().map(str::trim) == Some(key))
+        };
+        let mut t = format!(
+            "\n[[audit.remote]]\nname = \"offbox\"\nurl = \"{}\"\nhmac_secret_file = \"{{dir}}/hmac.key\"\nrequired = {required}\n",
+            self.url
+        );
+        for d in defaults.iter().filter(|d| !overridden(d)) {
+            t.push_str(d);
+            t.push('\n');
+        }
+        t.push_str(extra);
+        t.push('\n');
+        t
+    }
+}

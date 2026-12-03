@@ -220,7 +220,7 @@ allow_exes = ["{psql}"]
         ext = o.external_url,
         iss = o.oidc_issuer,
         psql = PSQL,
-        extra = o.extra
+        extra = o.extra.replace("{dir}", &dir.display().to_string())
     )
 }
 
@@ -246,9 +246,10 @@ impl Harness {
         store::save(&store_path, &pw(PASS), &s, WF).unwrap();
 
         let audit_path = dir.path().join("audit.jsonl");
+        let sinks = secretd::audit_remote::build_sinks(&cfg.audit).unwrap();
         let audit = match o.audit_writer {
-            Some(w) => Audit::from_writer(w),
-            None => Audit::open(&audit_path).unwrap(),
+            Some(w) => Audit::from_writer_with(w, cfg.audit.file.required, sinks),
+            None => Audit::open_with(&audit_path, cfg.audit.file.required, sinks).unwrap(),
         };
         let notifier = Arc::new(RecordingNotifier::default());
         let procs = Arc::new(StaticProcReader::new());

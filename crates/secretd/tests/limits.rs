@@ -46,7 +46,7 @@ async fn per_uid_pending_cap() {
         .await;
     h.notifier.wait_for(3).await;
     // Resolving one frees a slot.
-    h.core.deny(&n[0].request_id, admin());
+    h.core.deny(&n[0].request_id, admin()).await;
     assert_eq!(err_kind(&a.recv().await.unwrap()), "DENIED");
     h.peer.set(PeerCred {
         uid: 1000,
@@ -56,8 +56,9 @@ async fn per_uid_pending_cap() {
     let mut e = h.connect().await;
     e.send("secret.get", json!({"name": "third"})).await;
     h.notifier.wait_for(4).await;
-    for x in h.notifier.seen.lock().unwrap().iter() {
-        h.core.deny(&x.request_id, admin());
+    let seen = h.notifier.seen.lock().unwrap().clone();
+    for x in seen.iter() {
+        h.core.deny(&x.request_id, admin()).await;
     }
     let _ = (b.recv().await, d.recv().await, e.recv().await);
 }
@@ -84,13 +85,14 @@ async fn duplicate_requests_are_suppressed() {
     c.send("secret.get", json!({"name": "second"})).await;
     h.notifier.wait_for(2).await;
     // After resolution the same request is accepted again.
-    h.core.deny(&n[0].request_id, admin());
+    h.core.deny(&n[0].request_id, admin()).await;
     assert_eq!(err_kind(&a.recv().await.unwrap()), "DENIED");
     let mut d = h.connect().await;
     d.send("secret.get", json!({"name": "db-password"})).await;
     h.notifier.wait_for(3).await;
-    for x in h.notifier.seen.lock().unwrap().iter() {
-        h.core.deny(&x.request_id, admin());
+    let seen = h.notifier.seen.lock().unwrap().clone();
+    for x in seen.iter() {
+        h.core.deny(&x.request_id, admin()).await;
     }
     let _ = (c.recv().await, d.recv().await);
 }
@@ -114,8 +116,9 @@ async fn total_pending_cap() {
     });
     let mut c = h.connect().await;
     assert_eq!(err_kind(&c.get("other-user-only").await), "RATE_LIMITED");
-    for x in h.notifier.seen.lock().unwrap().iter() {
-        h.core.deny(&x.request_id, admin());
+    let seen = h.notifier.seen.lock().unwrap().clone();
+    for x in seen.iter() {
+        h.core.deny(&x.request_id, admin()).await;
     }
     let _ = (a.recv().await, b.recv().await);
 }
@@ -249,7 +252,7 @@ async fn idle_connections_are_closed_but_waiting_requests_are_not() {
     pause(1500).await;
     assert!(idle.recv().await.is_none(), "idle connection was closed");
     // The connection waiting for approval is not subject to the idle timeout.
-    h.core.deny(&n[0].request_id, admin());
+    h.core.deny(&n[0].request_id, admin()).await;
     assert_eq!(err_kind(&waiting.recv().await.unwrap()), "DENIED");
 }
 
@@ -388,6 +391,13 @@ async fn audit_log_format_and_event_sequence() {
     );
     assert_eq!(lines[2]["request_id"].as_str().unwrap().len(), 32);
     assert_eq!(lines[4]["outcome"], "retry");
+    // Hash chain: consecutive seq, each prev the hash of the line before.
+    for (i, l) in lines.iter().enumerate() {
+        assert_eq!(l["seq"], i as u64 + 1);
+        assert_eq!(l["prev"].as_str().unwrap().len(), 64);
+    }
+    let report = secret_proto::auditchain::verify_log(h.audit_raw().lines());
+    assert!(report.ok(), "{:?}", report.findings);
     // Never values, passphrases, tokens or client reasons.
     let raw = h.audit_raw();
     for bad in ["hunter2", "bad-pass-xyz", PASS, "SECRET-REASON-TEXT"] {
@@ -584,7 +594,7 @@ async fn requests_that_reach_the_owner_do_not_use_the_rejection_budget() {
     for _ in 0..4 {
         c.send("secret.get", json!({"name": "db-password"})).await;
         let n = h.notifier.wait_for(1).await;
-        h.core.deny(&n.last().unwrap().request_id, admin());
+        h.core.deny(&n.last().unwrap().request_id, admin()).await;
         assert_eq!(err_kind(&c.recv().await.unwrap()), "DENIED");
         h.notifier.seen.lock().unwrap().clear();
     }

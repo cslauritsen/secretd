@@ -80,6 +80,38 @@ redirect_url = "https://secretd.example.com/auth/callback"
 owner_emails = ["owner@example.com"]
 session_ttl_secs = 3600
 
+# Audit sinks (optional). Without this section the local file below is the only copy,
+# and root on this host can rewrite it (and recompute its hash chain) undetectably. A
+# remote sink on another machine is the trust anchor: it stores its own copy and
+# acknowledges every line with a signed ack. See README "Audit log and limits".
+#
+# [audit.file]
+# required = true        # daemon.audit_log; a failed write fails closed (default)
+#
+# [[audit.remote]]
+# name = "offbox"
+# url = "https://audit.example.net/ingest"   # secret-audit-receiver behind TLS, other host
+# # HMAC-SHA256 key, same on the receiver. secretd:secretd 0400; never readable by
+# # secretd-clients (`secretctl check-config` warns).
+# hmac_secret_file = "/etc/secretd/audit-remote.key"
+# # true: an unacknowledged line fails the actions that fail closed for a dead log file
+# # (new request, approval attempt, approval, release, admin.approve/pending). Must be set.
+# required = true
+# timeout_secs = 5        # per HTTP attempt
+# attempts = 3            # with exponential backoff from backoff_ms
+# backoff_ms = 200
+# ack_timeout_secs = 10   # longest an action waits for its ack (keep 3x this < approval.request_timeout_secs)
+# queue_size = 1024       # lines waiting; beyond it best-effort lines are dropped (and declared as a gap)
+# max_batch = 64          # lines per POST
+#
+# # Alert webhook (never required, no ack), e.g. a Home Assistant webhook automation
+# # that pushes a phone notification. Same X-Secretd-Signature HMAC as above.
+# [[audit.alert]]
+# name = "phone"
+# url = "https://homeassistant.example.net/api/webhook/secretd-audit"
+# hmac_secret_file = "/etc/secretd/audit-alert.key"
+# events = ["released", "decrypt_failed"]   # decrypt_failed = wrong passphrase attempt
+
 # One block per secret. Names: [A-Za-z0-9._/-]+. A secret with no allow_uids/allow_gids
 # is unreachable. allow_exes must be absolute; allow_any_exe = true is the only way to
 # omit it (a warning is logged).

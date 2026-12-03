@@ -1,0 +1,28 @@
+[package]
+name = "secret-audit-receiver"
+description = "Reference off-box receiver for secretd's hash-chained audit log"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "secret_audit_receiver"
+path = "src/lib.rs"
+
+[[bin]]
+name = "secret-audit-receiver"
+path = "src/main.rs"
+
+[dependencies]
+secret-proto = { path = "../secret-proto", features = ["audit"] }
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+libc.workspace = true
+time = { version = "0.3", features = ["formatting"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "process"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+
+[dev-dependencies]
+tempfile.workspace = true

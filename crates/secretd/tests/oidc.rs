@@ -327,7 +327,9 @@ async fn session_is_reused_across_requests_without_relogin() {
         let path = path_of(&n.approval_url);
         // Same session, no new OIDC round trip (the mock saw exactly one token request).
         assert_eq!(w.get(&path, Some(&sess)).await.status, 200);
-        w.h.core.deny(&n.request_id, secretd::core::Source::Admin);
+        w.h.core
+            .deny(&n.request_id, secretd::core::Source::Admin)
+            .await;
         let _ = conn.recv().await;
     }
     assert_eq!(w.oidc.state.token_requests.lock().unwrap().len(), 1);

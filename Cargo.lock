@@ -2520,6 +2520,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "secret-audit-receiver"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "libc",
+ "secret-proto",
+ "serde_json",
+ "tempfile",
+ "time",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "secret-client"
 version = "0.1.0"
 dependencies = [
@@ -2538,10 +2554,12 @@ dependencies = [
  "age",
  "base64 0.22.1",
  "getrandom 0.2.17",
+ "hmac",
  "libc",
  "nix",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "toml 0.8.23",
@@ -2583,6 +2601,7 @@ dependencies = [
  "nix",
  "openidconnect",
  "reqwest",
+ "secret-audit-receiver",
  "secret-client",
  "secret-proto",
  "serde",

@@ -31,7 +31,7 @@ async fn deny_during_unseal_cannot_contradict_the_release() {
     let approve = tokio::spawn(async move { core.approve(&id2, pw(PASS), admin()).await });
     pause(150).await; // approve is now inside the unseal window
                       // The owner cannot deny what is already being released.
-    assert_eq!(h.core.deny(&id, admin()), DenyOutcome::Busy);
+    assert_eq!(h.core.deny(&id, admin()).await, DenyOutcome::Busy);
     assert_eq!(approve.await.unwrap(), ApproveOutcome::Released);
 
     let g: GetResult = serde_json::from_value(c.recv().await.unwrap().result.unwrap()).unwrap();

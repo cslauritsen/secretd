@@ -9,6 +9,8 @@ pub mod sanitize;
 
 #[cfg(feature = "server")]
 pub mod acl;
+#[cfg(feature = "audit")]
+pub mod auditchain;
 #[cfg(feature = "server")]
 pub mod config;
 #[cfg(feature = "server")]

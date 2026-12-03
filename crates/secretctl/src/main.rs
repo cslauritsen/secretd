@@ -1,6 +1,7 @@
 //! `secretctl`: admin CLI for secretd.
 
 mod admin;
+mod auditverify;
 mod checkconfig;
 mod store_cmds;
 mod util;
@@ -68,6 +69,15 @@ pub enum Command {
     Deny { request_id: String },
     /// Validate the configuration, ACLs, OIDC settings and file permissions.
     CheckConfig,
+    /// Verify the audit log's hash chain, and compare it with a receiver's copy.
+    AuditVerify {
+        /// Local audit log file(s), oldest first (e.g. audit.jsonl.1 audit.jsonl).
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        /// The off-box receiver's log (secret-audit-receiver --log).
+        #[arg(long)]
+        receiver_log: Option<PathBuf>,
+    },
 }
 
 fn main() {
@@ -89,5 +99,9 @@ fn run(cli: Cli) -> Result<()> {
         Command::Approve { request_id } => admin::approve(&cli, request_id),
         Command::Deny { request_id } => admin::deny(&cli, request_id),
         Command::CheckConfig => checkconfig::run(&cli),
+        Command::AuditVerify {
+            files,
+            receiver_log,
+        } => auditverify::run(files, receiver_log.as_deref()),
     }
 }

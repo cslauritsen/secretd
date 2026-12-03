@@ -487,7 +487,9 @@ impl AppState {
     }
 
     fn audit(&self, ev: AuditEvent) {
-        let _ = self.core.audit(&ev);
+        // Not awaited: these events can be caused without authentication and
+        // must not hold an HTTP connection while a remote sink is slow.
+        let _ = self.core.audit_nowait(&ev);
     }
 
     fn rate_limited_response(&self, ip: IpAddr) -> Response {
@@ -751,7 +753,7 @@ async fn post_approve(
         return simple_page(StatusCode::FORBIDDEN, "Forbidden", "Invalid form token.");
     }
     match action.as_str() {
-        "deny" => match st.core.deny(&id, Source::Http(ip)) {
+        "deny" => match st.core.deny(&id, Source::Http(ip)).await {
             DenyOutcome::Denied => simple_page(StatusCode::OK, "Denied", "The request was denied."),
             DenyOutcome::DeniedUnaudited => simple_page(
                 StatusCode::OK,
