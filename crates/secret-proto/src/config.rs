@@ -693,6 +693,22 @@ impl Config {
             return err("approval connection limits and timeouts must be non-zero");
         }
 
+        // An HTTP approval waits for up to three acks (approve_attempt,
+        // approved, released) plus one unseal inside one HTTP request.
+        if let Some(r) = raw
+            .audit
+            .remote
+            .iter()
+            .filter(|r| r.required)
+            .find(|r| 3 * r.ack_timeout_secs + 5 > a.request_timeout_secs)
+        {
+            warnings.push(format!(
+                "audit.remote[{}].ack_timeout_secs = {}: a slow sink can push an HTTP approval past \
+                 approval.request_timeout_secs = {} (keep 3 x ack_timeout_secs + unseal time below it)",
+                r.name, r.ack_timeout_secs, a.request_timeout_secs
+            ));
+        }
+
         let o = &a.oidc;
         let issuer = url::Url::parse(&o.issuer)
             .map_err(|_| ConfigError("approval.oidc.issuer is not a valid URL".into()))?;
@@ -986,6 +1002,14 @@ owner_emails = ["Owner@Example.com"]
             "[[audit.remote]]\nurl = 'ftp://a/x'\nhmac_secret_file = '/k'\nrequired = false\n"
         )
         .is_err());
+        let c = parse(
+            "[[audit.remote]]\nurl = 'https://a/x'\nhmac_secret_file = '/k'\nrequired = true\nack_timeout_secs = 20\n",
+        )
+        .unwrap();
+        assert!(c
+            .warnings
+            .iter()
+            .any(|w| w.contains("ack_timeout_secs = 20")));
         let c = parse("[audit.file]\nrequired = false\n").unwrap();
         assert!(c.warnings.iter().any(|w| w.contains("fail closed")));
     }
