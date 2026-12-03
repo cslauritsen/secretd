@@ -391,6 +391,13 @@ async fn audit_log_format_and_event_sequence() {
     );
     assert_eq!(lines[2]["request_id"].as_str().unwrap().len(), 32);
     assert_eq!(lines[4]["outcome"], "retry");
+    // Hash chain: consecutive seq, each prev the hash of the line before.
+    for (i, l) in lines.iter().enumerate() {
+        assert_eq!(l["seq"], i as u64 + 1);
+        assert_eq!(l["prev"].as_str().unwrap().len(), 64);
+    }
+    let report = secret_proto::auditchain::verify_log(h.audit_raw().lines());
+    assert!(report.ok(), "{:?}", report.findings);
     // Never values, passphrases, tokens or client reasons.
     let raw = h.audit_raw();
     for bad in ["hunter2", "bad-pass-xyz", PASS, "SECRET-REASON-TEXT"] {
