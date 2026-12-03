@@ -236,8 +236,9 @@ Choices the specification left open, recorded as simply as possible.
 - Caller re-verification at release compares `/proc/<pid>/exe` and the stat start time with the
   values captured at connect, then re-checks the ACL against the *current* config (so a SIGHUP
   that removes access also stops requests that are already pending; the client sees `NOT_FOUND`).
-- Audit writes are synchronous with a per-write flush (no fsync per event, to keep approvals
-  quick); a write error fails the request closed with `INTERNAL` (see the policy below).
+- Audit writes to the local file are synchronous with a per-write flush (no fsync per event, to keep
+  approvals quick); a write error fails the request closed with `INTERNAL` (see the policy below).
+  Remote sinks and the hash chain are described in "Audit hash chain and sinks" below.
 - Besides the in-process tests, `tests/binary.rs` starts the real `secretd` binary (real sockets,
   real `SO_PEERCRED` and `/proc`) with `daemon.user = "root"`, which makes the privilege drop a
   no-op so the test also works as an unprivileged user.
@@ -291,3 +292,112 @@ Choices the specification left open, recorded as simply as possible.
   `/etc/secretd`, so nothing but the daemon user should be able to read secrets there. systemd
   `LoadCredential=` is an alternative. `secretctl check-config` warns when a credential file is
   readable by the client socket group.
+
+## Audit hash chain and sinks
+
+Threat model: root on the secretd host can edit, truncate or delete local files, the audit log
+included. The local hash chain makes *careless* edits visible; the trust anchor is a receiver on
+another machine that keeps its own copy. This gives tamper evidence and detection. It does not stop a
+live root attacker who is already holding an unsealed secret (see `HARDENING.md`).
+
+- **Chain format.** Every line written by `Audit` ends with `"seq":N,"prev":"<hex>"`: `seq` is a
+  monotonic `u64` starting at 1, `prev` is the hex SHA-256 of the previous line's exact bytes without
+  the trailing newline (64 zeros for the first line of a new chain). The fields are serialised last,
+  so with no `[audit]` section a line is byte-for-byte today's line plus these two fields; existing
+  readers that ignore unknown fields keep working. Lines stay single-write JSONL. Shared code (hashing,
+  HMAC, verification, comparison) is `secret_proto::auditchain` behind the `audit` feature.
+- **One lock, one order.** `Audit::submit` serialises the line, writes the file and offers the line to
+  every other sink under one `std::sync::Mutex` (the chain head). `seq` order is therefore file order
+  and the order in which every sink sees lines. A `seq` is consumed even when the file write fails: the
+  line may still reach a remote sink, and the missing local line then shows as a gap in `audit-verify`
+  instead of disappearing silently.
+- **Head recovery.** On open the head comes from the last line of the file (the tail is read, at most
+  1 MiB). A last line without chain fields (torn write, legacy line) supplies the hash; `seq` continues
+  from the last line that has one. A file that does not end in a newline gets one prepended to the next
+  line (still one write). A missing or empty file falls back to `<audit_log>.1` (rotated, then restarted
+  before anything was logged); with neither, a new chain starts at genesis, which a receiver reports as
+  a `rewind`. SIGHUP reopen keeps the head in memory, so the first line of the new file carries the hash
+  of the last line of the rotated one; the chain lock is held across the swap. Compressed rotations
+  (`.1.gz`) are not read: rotate with `delaycompress` or keep `.1` uncompressed.
+- **Sinks.** `AuditSink` trait with `submit` (called under the chain lock; must not block: local
+  writes or a non-blocking enqueue only) and `reopen`. Implementations: `FileSink` (the existing
+  file), `RemoteSink` (acknowledged HTTPS), `AlertSink` (fire-and-forget webhook). Config: optional
+  `[audit]` with `[audit.file] required` (default true), `[[audit.remote]]` (`required` has no default
+  and must be written) and `[[audit.alert]]` (never required). `daemon.audit_log` stays the file path.
+  `file.required = false` is allowed (the remote copy then decides) and draws a warning when no remote
+  sink is required either.
+- **Remote wire format.** `POST` of `{"records":[{"seq","prev","hash","line"}...],"head":{"seq","hash"},
+  "declared_gaps":[[a,b]...]}` with `X-Secretd-Signature: sha256=<HMAC-SHA256(key, body)>`; `line` is
+  the exact local line, `head` the local chain head when the batch left. The receiver answers 2xx with
+  `{"seq","hash"}` of the last record it stored and `X-Secretd-Signature` = HMAC over
+  `"secretd-audit-ack\n" || body` (domain separated, so a signed request can never be reflected as an
+  ack). A required line counts as recorded only after an ack whose signature verifies and whose seq and
+  hash equal the batch's last record. Redirects are disabled, the ack body is capped at 64 KiB, per-
+  attempt timeout, retries with exponential backoff, as for the notifier. Deviation from "one POST per
+  event": the sender drains what is queued (up to `max_batch`) into one POST. With an idle queue that
+  is one line per POST; under load it keeps head-of-line delay for an approval to one round trip.
+- **Bounding.** One background sender task per remote sink: at most one request in flight and at most
+  `queue_size` lines waiting. `submit` uses `try_send`: a best-effort line that does not fit is dropped,
+  and the next delivery declares the skipped range (`declared_gaps`); a line whose caller needs an ack
+  fails immediately (fail closed). A batch that is not acknowledged after all attempts is given up and
+  declared in the next delivery. The receiver flags declared gaps too (as `declared_gap`, distinct from
+  a silent `gap`).
+- **The sync/async split (decision).** `Audit::log` used to be synchronous and is called under std
+  mutexes; an ack is asynchronous. Chosen design: writing stays synchronous and cheap (`submit` returns
+  a `Ticket`), waiting is separate (`Ticket::wait().await`, bounded by the sink's `ack_timeout_secs`),
+  and it is only ever done after every std guard has been released (clippy's `await_holding_lock` is
+  part of `-D warnings`). `Core` exposes three paths:
+  - `Core::audit(..).await` (acked): `request_received`, `notified`, `approve_attempt`, `approved`,
+    `released`, a recorded `decrypt_failed` (retry/final), `denied`, `timeout`, and `admin_action` for
+    `admin.approve`/`admin.pending`. These are exactly the call sites whose result changes what happens.
+  - `Core::audit_nowait` (written and queued, result = file plus "could the required queue take it"):
+    events whose result was already ignored (`client_disconnected`, `notify_failed`, `caller_changed` at
+    release, the ACL re-check, `aborted`, `decrypt_failed` for `not_in_store`/`store_error`,
+    `admin_action` for `admin.deny`), and the HTTP-side `admin_action` events, which can be caused
+    without authentication and must not hold an approval-listener connection while a sink is slow.
+  - best effort: `audit_coalesced` and summary flushes. The file result is returned as before
+    (fail closed only for lines actually written); remote sinks never fail or slow them.
+- **Policy unchanged.** The per-action audit-write failure policy above is untouched; a required
+  sink's failure is fed into the same result the file write already produced. Where a file failure
+  fails the request, an unacknowledged required line does too (`request_received` -> `INTERNAL`, no
+  notification; `approve_attempt`/`approved` -> `Internal`, nothing released; `released` -> the value
+  is dropped and the owner is told "not released"; a `decrypt_failed` without ack grants no retry;
+  `admin.approve`/`admin.pending` refused). Where it proceeds (denied, timeout, disconnect, caller
+  change) it still proceeds and reports the gap as before: `DeniedUnaudited`, a `timeout` that turns
+  into `INTERNAL` (as for a dead file), stderr.
+- **Ordering and the `released` ack channel.** Audit order is unchanged: lines are chained in the order
+  the code produces them, and each awaited line is confirmed before the next step runs (the owner still
+  cannot act before `notified` is recorded, now including its remote ack). `released` is still audited
+  by the waiting request handler, which awaits the (now possibly remote) confirmation and only then
+  answers the approver's ack channel; the approver waits one round trip longer. `deny` became `async`:
+  the `denied` line is written and queued, the client is told, and only then are acks awaited, so a
+  slow sink never delays the denial itself.
+- **Alert sink.** `[[audit.alert]]`: for the configured events (default `released` and
+  `decrypt_failed`, i.e. a failed approval attempt) a JSON body `{"kind","title","event","seq","record"}`
+  is POSTed with the same signature header. `title` is a one-line summary for a phone notification built
+  only from audit fields. Bounded queue, retries, no ack; never required. No MQTT, no new dependencies.
+- **Reference receiver** (`secret-audit-receiver`, lib + bin, axum on plain HTTP behind a TLS proxy
+  like the approval endpoint). It verifies the HMAC, each record's hash and its `seq`/`prev` fields,
+  checks continuity against the last record it stored (recovered from its own log on start), appends
+  records and anomaly entries to its own JSONL file, `fsync`s, then acks. Anomalies (`gap`,
+  `declared_gap`, `chain_mismatch`, `rewind`, `head_behind`) never prevent storage; they are logged to
+  stderr, passed to `--alert-cmd`, and with `--exit-on-anomaly` the receiver exits with status 2 before
+  acking (so required sinks fail closed until someone looks). A delivery that is unsigned or
+  internally inconsistent is rejected (401/400) and nothing is stored. Because the HMAC key is on the
+  secretd host, root there can forge deliveries and verify acks; it cannot rewrite what the receiver
+  already stored, and anything it sends later must continue from the receiver's last seq and hash or
+  show up as a gap, mismatch or rewind. That is what makes tampering detectable.
+- **`secretctl audit-verify FILE... [--receiver-log FILE]`.** Files oldest first. Reports unparseable
+  lines, unchained lines inside the chain, seq gaps, rewinds (reordering, duplicates, restarts) and
+  `prev` mismatches; lines before the chain started (older secretd) are accepted as a legacy prefix.
+  The last line has no successor, so altering it is only visible against the receiver. With a
+  receiver log it lists seqs altered locally, missing locally (removed, or the local write failed),
+  present locally but never received (declared gap, outage, or forged) and the receiver's own anomaly
+  entries; receiver entries older than the local file count as rotated away. Exit status 1 on any
+  finding.
+- **Config checks.** Sink URLs must be http(s); plain http to a non-loopback host is a warning (the
+  HMAC still protects integrity, not confidentiality). `check-config` treats sink keys like the other
+  credential files (warns when readable by the client socket group or by group/others) and warns when
+  no remote sink exists. The config warns when `3 x ack_timeout_secs + 5 s` exceeds
+  `approval.request_timeout_secs` (an HTTP approval can wait for three acks).
+

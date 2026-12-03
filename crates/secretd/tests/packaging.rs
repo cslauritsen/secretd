@@ -112,3 +112,34 @@ fn clients_group_is_dedicated() {
         "credential files must not be group-readable"
     );
 }
+
+#[test]
+fn commented_audit_example_parses() {
+    struct NoNames;
+    impl secret_proto::config::NameResolver for NoNames {
+        fn uid(&self, _: &str) -> Option<u32> {
+            Some(1000)
+        }
+        fn gid(&self, _: &str) -> Option<u32> {
+            Some(1000)
+        }
+    }
+    let cfg = read("config.example.toml");
+    let start = cfg.find("# [audit.file]").expect("audit example present");
+    let end = cfg[start..].find("\n\n").map_or(cfg.len(), |e| start + e);
+    let audit: String = cfg[start..end]
+        .lines()
+        .filter_map(|l| l.strip_prefix("# "))
+        .filter(|l| {
+            let t = l.trim_start();
+            t.starts_with('[') || t.contains(" = ")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(audit.contains("[[audit.remote]]") && audit.contains("[[audit.alert]]"));
+    let c = secret_proto::config::Config::parse(&format!("{cfg}\n{audit}\n"), &NoNames)
+        .unwrap_or_else(|e| panic!("{e}\n{audit}"));
+    assert_eq!(c.audit.remote.len(), 1);
+    assert!(c.audit.remote[0].required);
+    assert_eq!(c.audit.alert[0].events, vec!["released", "decrypt_failed"]);
+}

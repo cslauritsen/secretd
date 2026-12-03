@@ -22,7 +22,8 @@ time.
   defence in depth, not a boundary:** a process running as an allowed uid can run an allowed binary
   (or win a connect/fork/exec race) and pass the ACL. The owner's per-request approval and passphrase
   are the real gate, so give secrets to dedicated uids and read the caller details on the approval page.
-* Per-secret ACLs (uid / gid / executable path), per-uid rate limits, an append-only audit log.
+* Per-secret ACLs (uid / gid / executable path), per-uid rate limits, a hash-chained audit log that
+  can be mirrored to an off-box receiver which acknowledges every line (tamper evidence).
 * Owner authentication is Google OIDC restricted to an email allowlist; `secretd` itself speaks
   plain HTTP on loopback and sits behind a TLS-terminating reverse proxy.
 
@@ -32,7 +33,8 @@ time.
 | `secretctl` | admin CLI: init/add/remove/list, rotate-passphrase, check-config, terminal approve/deny |
 | `secret` | client CLI: `get`, `list`, `inject` |
 | `secret-client` | Rust client library |
-| `secret-proto` | shared protocol types, store format, config model |
+| `secret-proto` | shared protocol types, store format, config model, audit hash chain |
+| `secret-audit-receiver` | reference off-box receiver for the audit log (verifies, stores, acks) |
 
 See [`docs/DECISIONS.md`](docs/DECISIONS.md) for choices the spec left open and
 [`docs/HARDENING.md`](docs/HARDENING.md) for the security review.
@@ -171,7 +173,49 @@ secretd.example.com {
 on `SIGHUP`: rotate with `mv audit.jsonl audit.jsonl.1 && systemctl reload secretd`. Repeated
 rejections (`rate_limited`, `acl_denied`, `caller_changed`, HTTP limiter hits) are written once per
 60 s window per uid/IP followed by a summary line with a count; real approvals are logged
-individually and fail closed if the log cannot be written. The unit bounds descriptors, memory
+individually and fail closed if the log cannot be written.
+
+Every line ends with `"seq":N,"prev":"<hex SHA-256 of the previous line>"`. The chain continues
+across restarts and rotations (the first line of a new file links to the last line of the rotated
+one; after a restart with an empty file the head is read from `audit.jsonl.1`). Check it with
+
+```sh
+secretctl audit-verify /var/log/secretd/audit.jsonl.1 /var/log/secretd/audit.jsonl
+```
+
+which reports modified, removed, inserted and reordered lines. **Root on the secretd host can still
+rewrite the whole file and recompute the chain**, so the local log alone proves nothing against
+root. For that, run `secret-audit-receiver` on a *different* machine and add it as a required
+remote sink:
+
+```toml
+[[audit.remote]]
+name = "offbox"
+url = "https://audit.example.net/ingest"         # TLS proxy in front of the receiver
+hmac_secret_file = "/etc/secretd/audit-remote.key" # secretd:secretd 0400, same key on the receiver
+required = true
+```
+
+```sh
+# on the receiver host (behind its own TLS proxy)
+secret-audit-receiver --listen 127.0.0.1:9440 --key-file /etc/secret-audit/key \
+    --log /var/lib/secret-audit/received.jsonl --alert-cmd '/usr/local/bin/page-me'
+# later, compare both copies
+secretctl audit-verify audit.jsonl --receiver-log received.jsonl
+```
+
+Every line is POSTed (HMAC-signed, in seq order, batched) and a required sink counts a line as
+recorded only after the receiver's signed ack names its seq and hash. Actions that fail closed when
+the file cannot be written (a new request, notification, approval attempt, approval, release,
+recorded wrong passphrase, `admin.approve`/`admin.pending`) fail closed in the same way when a
+required sink does not acknowledge in time (`ack_timeout_secs`, default 10 s). Denials, timeouts and
+disconnects proceed and report the gap. Coalesced rejections are only sent best effort, so a remote
+outage cannot be turned into a local slowdown. The receiver logs and alerts on any seq gap, chain
+mismatch or rewind. An optional `[[audit.alert]]` webhook (same signature scheme) pushes `released`
+and failed passphrase attempts (`decrypt_failed`) to Home Assistant or similar. See
+`packaging/config.example.toml` and `docs/DECISIONS.md` ("Audit hash chain and sinks").
+
+The unit bounds descriptors, memory
 (`MemoryMax=1G`: one scrypt derivation needs about 256 MiB at the default work factor, and stores
 above work factor 2^22 are refused) and tasks; raise `LimitNOFILE` if you raise the connection limits.
 
